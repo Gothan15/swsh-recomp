@@ -55,20 +55,47 @@ def sarc_files(data):
 # Header, a _STR string block, a _DIC dictionary, then one BRTI record per texture and one BRTD block with
 # every texture's image data, concatenated in BRTI order. Each BRTI carries its name's offset in the _STR
 # block, its pixel format, size, and the byte size of its image data (level 0 only, block-linear).
+#
+# A stock __Combined.bntx payload is NOT one BNTX: it is several complete BNTX containers concatenated
+# (pokebox_top.arc has five: one 90-texture UI container plus four one-texture icon_player_npc ones;
+# xmenu_top_00.arc has two). Each container keeps its own header, _STR/_DIC, BRTI records and BRTD block,
+# so every container in the payload has to be walked, not just the first. The first container of some
+# payloads (pokebox, live_tournament) also has its leading 16 bytes zeroed - the 'BNTX' magic and the
+# version/BOM fields are gone - while its NX block at +0x20 is intact, so a container is recognised by
+# that NX block, with or without the magic.
+
+def bntx_containers(data):
+    """Start offsets of every BNTX container inside a (possibly combined) payload."""
+    starts = []
+    i = data.find(b'BNTX')
+    while i >= 0:
+        if data[i + 0x20:i + 0x24] == b'NX  ':
+            starts.append(i)
+        i = data.find(b'BNTX', i + 1)
+    if data[0x20:0x24] == b'NX  ' and (not starts or starts[0] != 0):
+        starts = [0] + starts  # first container with its magic zeroed
+    return starts
 
 def bntx_textures(data):
-    if data[:4] != b'BNTX':
-        return
-    # The BRTI records start after the _DIC; find them by scanning for the BRTI magic from the first _RLT-free
-    # offset: the header is 32 bytes, _STR and _DIC follow; the first BRTI is the first 'BRTI' at or after 32.
-    off = data.find(b'BRTI', 32)
+    starts = bntx_containers(data)
+    for ci, start in enumerate(starts):
+        end = starts[ci + 1] if ci + 1 < len(starts) else len(data)
+        yield from _bntx_textures_one(data, start, end)
+
+def _bntx_textures_one(data, start, end):
+    # The BRTI records start after the _DIC; find them by scanning for the BRTI magic from the first
+    # _RLT-free offset: the header is 32 bytes, _STR and _DIC follow; the first BRTI is the first 'BRTI'
+    # at or after 32.
+    off = data.find(b'BRTI', start + 32, end)
     textures = []
-    while off >= 0 and data[off:off + 4] == b'BRTI':
+    while 0 <= off < end and data[off:off + 4] == b'BRTI':
         block_size, next_off = struct.unpack_from('<II', data, off + 4)
         fmt, w, h = struct.unpack_from('<III', data, off + 0x1C)[0], \
             struct.unpack_from('<I', data, off + 0x24)[0], struct.unpack_from('<I', data, off + 0x28)[0]
         size = struct.unpack_from('<I', data, off + 0x50)[0]
         name_off = struct.unpack_from('<Q', data, off + 0x60)[0]
+        # Name offsets are relative to the container start, not the payload start.
+        name_off += start
         # The name is a u16 length followed by the characters, at that offset in the file; the stored
         # length runs 2 bytes past the name (a trailer), so the name proper ends at the first byte that
         # cannot be part of one.
@@ -84,8 +111,11 @@ def bntx_textures(data):
         if next_off <= 0:
             break
         off += next_off
-    # Image data: the BRTD block starts right after the last BRTI record.
-    brtd = data.find(b'BRTD', off if textures else 32)
+    # Image data: the BRTD block starts right after the last BRTI record (inside this container);
+    # the blobs are sliced from the payload at that absolute position, concatenated in BRTI order.
+    brtd = data.find(b'BRTD', off if textures else start + 32, end)
+    if brtd < 0:
+        return
     pos = brtd + 16
     for t in textures:
         t['data'] = data[pos:pos + t['size']]
