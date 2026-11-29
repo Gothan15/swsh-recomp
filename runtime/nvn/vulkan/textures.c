@@ -11,6 +11,7 @@
 #include "vk.h"
 #include "../astc.h"
 #include "../renderer.h"
+#include "../texpatch.h"
 #include "../../settings.h"
 
 // ================================================================== formats
@@ -541,10 +542,13 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     uint64_t h = hash_full(mem, total);
     b->full_frame = frame;
     b->sample_hash = fnv_sample(mem, total);
-    if (b->uploaded && h == b->data_hash) return;
+    // Button prompts (../texpatch.c): an unchanged texture still has to go up again when the prompt state
+    // moved (another device, another pad family, a rebind) - but only prompt textures pay for that check.
+    if (b->uploaded && h == b->data_hash && (b->patch_gen == texpatch_state() || !texpatch_knows(h))) return;
     if (b->uploaded && h != b->data_hash) b->dynamic = true;
     b->data_hash = h;
     b->uploaded = true;
+    b->patch_gen = texpatch_knows(h) ? texpatch_state() : 0;
     if (b->format != mf.vf && !b->astc_bw) return;  // unsupported format: nothing sensible to copy
     VkCommandBuffer cb = vk_upload_cmd();
     uint32_t layers = t->layout.layers ? t->layout.layers : 1;
@@ -591,6 +595,10 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 FILE *f = fopen(path, "wb");
                 if (f) { fwrite(lin, 1, (size_t)row * l.hb, f); fclose(f); }
             }
+            // Button prompts (../texpatch.c): stamp the current device's icon over the stock one. After the
+            // dump, so a dumped texture is always the stock bytes the patch file was made from.
+            if (lv == 0 && layer == 0)
+                texpatch_apply(h, l.w, l.h, row, fi->bpb, fi->bw, fi->bh, lin);
             if (expand) {  // RGB8 / RGBA4 / RGB5A1 -> RGBA8
                 uint8_t *o = s.ptr;
                 uint64_t n = (uint64_t)l.wb * l.hb * l.d;
