@@ -25,6 +25,7 @@ extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.c
 extern "C" {
 #include "../hle.h"
 #include "../input_bind.h"
+#include "../nvn/texpatch.h"
 #include "../settings.h"
 #include "menu.h"
 #include "../paths.h"
@@ -159,6 +160,9 @@ bool menu_handle_event(const SDL_Event *e) {
     static bool back_down, start_down;
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;
+    // The button prompts (nvn/texpatch.c) follow the same "last device" rule as the focus above.
+    if (e->type == SDL_EVENT_KEY_DOWN) texpatch_note_device(false);
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) texpatch_note_device(true);
     bool typing = g_kbd.load() == 1;  // (the name entry: keys are text, not shortcuts)
     if (typing && e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) {  // Enter confirms, Esc cancels
         if (e->key.scancode == SDL_SCANCODE_RETURN || e->key.scancode == SDL_SCANCODE_KP_ENTER) { g_kbd = 2; return true; }

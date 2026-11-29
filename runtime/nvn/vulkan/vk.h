@@ -90,6 +90,7 @@ typedef struct TexBackend {
     bool astc_srgb;
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     uint64_t dirty_seq;  // last host write (backend_pool_written) this texture was checked against
+    uint64_t patch_gen;  // button-prompt generation (nvn/texpatch.c) this upload was stamped with
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
