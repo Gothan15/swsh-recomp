@@ -25,9 +25,10 @@ bool texpatch_knows(uint64_t guest_hash);
 
 // Stamp the current device's prompts into a freshly deswizzled level-0 buffer, when the texture is a known
 // prompt texture. Called from upload_texture() (runtime/nvn/vulkan/textures.c) with the hash it already
-// computed and the guest format's block metrics; only BC3 (16-byte 4x4 blocks) is patched - anything else, an
-// unknown hash, or a missing patch file leaves the buffer untouched. Returns true when the texture was a
-// prompt texture (patched, or deliberately left stock for the current device).
+// computed and the guest format's block metrics. Pad prompts are pregenerated blocks, copied for any block
+// format; keyboard prompts are composed here for BC3 (kind 1) and BC5 (kind 2) textures - anything else,
+// an unknown hash, or a missing patch file leaves the buffer untouched. Returns true when the texture was
+// a prompt texture (patched, or deliberately left stock for the current device).
 bool texpatch_apply(uint64_t guest_hash, uint32_t w, uint32_t h, uint32_t row, uint32_t bpb, uint32_t bw,
                     uint32_t bh, uint8_t *buf);
 
@@ -41,21 +42,28 @@ bool texpatch_apply(uint64_t guest_hash, uint32_t w, uint32_t h, uint32_t row, u
 //   entries: entry_count records of
 //            u64 guest_hash   hash_full (textures.c) over the texture's guest bytes
 //            u16 width, u16 height   texels of the texture the entry applies to
-//            u8  kind         1 = BC3 blocks; anything else is skipped by the loader
+//            u8  kind         the texture's block format: 1 = BC3, 2 = BC5, 3 = BC1, 4 = BC4, 5 = BC2,
+//                             6 = BC7. The blob's blocks are always in this format.
 //            u8  slot         BIND_* index of the button this icon prompts for,
 //                             0xFE = a fixed icon (capture, home: no per-device key exists,
 //                             only the family art applies), 0xFF = unused
 //            u16 rx, u16 ry, u16 rw, u16 rh   the icon's region (texels) inside the texture;
 //                             the whole texture when the icon uploads on its own (the usual case)
-//            u32 xbox_off, u32 xbox_size   the region's BC3 blocks for an Xbox pad,
+//            u32 xbox_off, u32 xbox_size   the region's blocks for an Xbox pad,
 //            u32 ps_off,  u32 ps_size     same for a PlayStation pad
 //                             (offsets relative to the start of the blob section; size 0 = no art,
-//                             the stock icon stays for that family)
+//                             the stock icon stays for that family). For BC5 entries the blocks carry
+//                             the stock G channel (the button body) with a redrawn R glyph.
 //   glyphs:  glyph_count records of
 //            u16 label_len, label bytes (the bind_key_label() spelling: "A", "Space", "Left Shift", ...),
 //            then glyph_cell * glyph_cell RGBA8 texels of that key's cap, drawn by the generator
-//   blob:    the pregenerated BC3 region blocks the entry offsets point into. A region's blocks are stored
+//   blob:    the pregenerated region blocks the entry offsets point into. A region's blocks are stored
 //            as a rectangle: ceil(rw / 4) blocks per row, ceil(rh / 4) rows, no padding between rows.
+//
+// Keyboard composition by kind: BC3 entries get the cap drawn as a picture (the glyph's RGBA, BC3-encoded
+// here). BC5 entries are two masks - G is the button body, R the glyph on it - so only the R half of each
+// block is rewritten, from a mask derived from the cap (its bright legend on the dark cap); the G half,
+// and with it the stock body, is preserved byte for byte. Other kinds keep the stock icon on a keyboard.
 
 #ifdef __cplusplus
 }

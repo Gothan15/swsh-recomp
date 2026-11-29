@@ -9,7 +9,9 @@
 //
 //   - keyboard (the complete variant): the entry's region is redrawn as a key cap carrying the glyph of the
 //     key CURRENTLY bound to that button (g_bind_key + bind_key_label()), composed from the glyph strip in
-//     the patch file and BC3-encoded here, so rebinding a key changes the prompts on the next upload;
+//     the patch file and encoded here, so rebinding a key changes the prompts on the next upload. BC3 icons
+//     take the cap as a picture; BC5 icons - the stock format, two masks: G the button body, R the glyph -
+//     take it as a mask written into the R half of each block only, so the stock body survives untouched;
 //   - Xbox / PlayStation pad: the region's blocks are copied from the pregenerated family art in the file
 //     (the generator draws those faces offline, where the time and the pixels are cheap);
 //   - Nintendo pad, a fixed icon on the keyboard, or missing family art: the stock icon stays.
@@ -29,8 +31,16 @@
 extern int input_pad_family(void);  // runtime/hle/input.c: 0 Nintendo / other, 1 Xbox, 2 PlayStation
 
 // ------------------------------------------------------------------ patch file, loaded once
+// Entry kinds (the texture's block format, see texpatch.h): BC3 and BC5 get keyboard composition here;
+// every kind accepts the pregenerated pad blocks.
 #define KIND_BC3 1
+#define KIND_BC5 2
+#define KIND_BC1 3
+#define KIND_BC4 4
 #define SLOT_FIXED 0xFE
+
+// Bytes per 4x4 block for an entry kind (BC1/BC4 store 8, the rest 16).
+static uint32_t kind_bpb(uint8_t kind) { return kind == KIND_BC1 || kind == KIND_BC4 ? 8 : 16; }
 
 typedef struct {
     uint64_t hash;
@@ -156,10 +166,10 @@ static const Entry *find(uint64_t hash) {
 
 bool texpatch_knows(uint64_t guest_hash) { return find(guest_hash) != NULL; }
 
-// ------------------------------------------------------------------ a small BC3 encoder
-// The keyboard caps are composed in RGBA at stamp time, so their blocks have to be encoded here. The art is
-// flat (a cap, a border, a glyph), so the simple form is plenty: per-channel min/max endpoints, the nearer
-// palette entry per texel, and the same for alpha with the 8-step palette.
+// ------------------------------------------------------------------ small block encoders
+// The keyboard caps are composed at stamp time, so their blocks have to be encoded here. The art is
+// flat (a cap, a border, a glyph), so the simple forms are plenty: per-channel min/max endpoints, the
+// nearer palette entry per texel.
 static uint16_t q565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
 }
@@ -168,28 +178,34 @@ static void un565(uint16_t v, uint8_t rgb[3]) {
     rgb[0] = (r << 3) | (r >> 2); rgb[1] = (g << 2) | (g >> 4); rgb[2] = (b << 3) | (b >> 2);
 }
 
-static void bc3_block(const uint8_t *tex, uint32_t stride, uint8_t out[16]) {
-    // Alpha: endpoints are the extremes; indices pick the nearest of the interpolated palette (a0 > a1 form).
-    uint8_t amin = 255, amax = 0;
+// One BC4 block (8 bytes) from 16 single-channel values in row-major order: endpoints are the extremes,
+// indices pick the nearest of the interpolated palette (the a0 > a1 form, all 8 entries interpolated).
+// This is also the alpha half of a BC3 block and each half of a BC5 block.
+static void bc4_block(const uint8_t vals[16], uint8_t out[8]) {
+    uint8_t vmin = 255, vmax = 0;
     for (int i = 0; i < 16; i++) {
-        uint8_t a = tex[(i / 4) * stride + (i % 4) * 4 + 3];
-        if (a < amin) amin = a;
-        if (a > amax) amax = a;
+        if (vals[i] < vmin) vmin = vals[i];
+        if (vals[i] > vmax) vmax = vals[i];
     }
-    out[0] = amax; out[1] = amin;
-    uint64_t abits = 0;
-    if (amax > amin) {  // the a0 > a1 form: all 8 palette entries interpolate between the endpoints
+    out[0] = vmax; out[1] = vmin;
+    uint64_t bits = 0;
+    if (vmax > vmin) {
         uint8_t pal[8];
-        for (int i = 0; i < 8; i++) pal[i] = (uint8_t)(((7 - i) * amax + i * amin) / 7);
+        for (int i = 0; i < 8; i++) pal[i] = (uint8_t)(((7 - i) * vmax + i * vmin) / 7);
         for (int i = 0; i < 16; i++) {
-            uint8_t a = tex[(i / 4) * stride + (i % 4) * 4 + 3];
             int best = 0, bd = 1 << 30;
-            for (int j = 0; j < 8; j++) { int d = abs((int)pal[j] - a); if (d < bd) { bd = d; best = j; } }
-            abits |= (uint64_t)best << (3 * i);
+            for (int j = 0; j < 8; j++) { int d = abs((int)pal[j] - vals[i]); if (d < bd) { bd = d; best = j; } }
+            bits |= (uint64_t)best << (3 * i);
         }
     }
-    out[2] = (uint8_t)abits; out[3] = (uint8_t)(abits >> 8); out[4] = (uint8_t)(abits >> 16);
-    out[5] = (uint8_t)(abits >> 24); out[6] = (uint8_t)(abits >> 32); out[7] = (uint8_t)(abits >> 40);
+    for (int i = 0; i < 6; i++) out[2 + i] = (uint8_t)(bits >> (8 * i));
+}
+
+static void bc3_block(const uint8_t *tex, uint32_t stride, uint8_t out[16]) {
+    // Alpha: the BC4 encoding of the texels' alpha channel.
+    uint8_t avals[16];
+    for (int i = 0; i < 16; i++) avals[i] = tex[(i / 4) * stride + (i % 4) * 4 + 3];
+    bc4_block(avals, out);
     // Color: endpoints from the per-channel extremes, quantized; the 4-color form needs c0 > c1 as integers.
     uint8_t mn[3] = {255, 255, 255}, mx[3] = {0, 0, 0};
     for (int i = 0; i < 16; i++) {
@@ -219,7 +235,8 @@ static void bc3_block(const uint8_t *tex, uint32_t stride, uint8_t out[16]) {
     out[12] = (uint8_t)cbits; out[13] = (uint8_t)(cbits >> 8); out[14] = (uint8_t)(cbits >> 16); out[15] = (uint8_t)(cbits >> 24);
 }
 
-// Encode an rw x rh RGBA canvas into the region's blocks of the linear buffer (block rows of `row` bytes).
+// Encode an rw x rh RGBA canvas into the region's blocks of the linear buffer (block rows of `row`
+// bytes) as BC3 - the keyboard path for picture-format (BC3) icons.
 static void stamp_rgba(const Entry *e, const uint8_t *canvas, uint8_t *buf, uint32_t row) {
     uint32_t rbw = (e->rw + 3) / 4, rbh = (e->rh + 3) / 4;
     uint8_t tex[16 * 4];
@@ -237,12 +254,32 @@ static void stamp_rgba(const Entry *e, const uint8_t *canvas, uint8_t *buf, uint
         }
 }
 
-// Copy pregenerated region blocks (stored as a tight rectangle of blocks) into the buffer.
-static void stamp_blocks(const Entry *e, const uint8_t *blocks, uint8_t *buf, uint32_t row) {
+// Copy pregenerated region blocks (stored as a tight rectangle of blocks, in the texture's own format)
+// into the buffer.
+static void stamp_blocks(const Entry *e, const uint8_t *blocks, uint8_t *buf, uint32_t row, uint32_t bpb) {
     uint32_t rbw = (e->rw + 3) / 4, rbh = (e->rh + 3) / 4;
     for (uint32_t by = 0; by < rbh; by++)
-        memcpy(buf + (size_t)(e->ry / 4 + by) * row + (size_t)(e->rx / 4) * 16,
-               blocks + (size_t)by * rbw * 16, (size_t)rbw * 16);
+        memcpy(buf + (size_t)(e->ry / 4 + by) * row + (size_t)(e->rx / 4) * bpb,
+               blocks + (size_t)by * rbw * bpb, (size_t)rbw * bpb);
+}
+
+// The keyboard path for BC5 icons: the glyph mask (one byte per texel of the region) is encoded into
+// only the R half (the first 8 bytes) of each block. The G half - the button body - is the stock data
+// already sitting in the buffer, and stays byte for byte what the game shipped.
+static void stamp_mask_r(const Entry *e, const uint8_t *mask, uint8_t *buf, uint32_t row, uint32_t bpb) {
+    uint32_t rbw = (e->rw + 3) / 4, rbh = (e->rh + 3) / 4;
+    uint8_t vals[16];
+    for (uint32_t by = 0; by < rbh; by++)
+        for (uint32_t bx = 0; bx < rbw; bx++) {
+            for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++) {
+                    uint32_t sx = bx * 4 + x < e->rw ? bx * 4 + x : e->rw - 1;
+                    uint32_t sy = by * 4 + y < e->rh ? by * 4 + y : e->rh - 1;
+                    vals[y * 4 + x] = mask[(size_t)sy * e->rw + sx];
+                }
+            uint8_t *dst = buf + ((size_t)(e->ry / 4 + by) * row) + (size_t)(e->rx / 4 + bx) * bpb;
+            bc4_block(vals, dst);
+        }
 }
 
 // ------------------------------------------------------------------ glyph lookup
@@ -281,13 +318,13 @@ bool texpatch_apply(uint64_t guest_hash, uint32_t w, uint32_t h, uint32_t row, u
                     uint32_t bh, uint8_t *buf) {
     const Entry *e = find(guest_hash);
     if (!e) return false;
-    if (e->kind != KIND_BC3 || bpb != 16 || bw != 4 || bh != 4) return true;  // known, but not a BC3 icon
+    if (bw != 4 || bh != 4 || bpb != kind_bpb(e->kind)) return true;  // known, but not its block layout
     if (e->w != w || e->h != h) return true;  // a hash collision or a changed game version: leave it stock
     int fam = family();
     if (fam == 0) return true;  // a Nintendo pad prompts with the stock icons
     if (fam == 1 || fam == 2) {  // a pad: the pregenerated family art, when the generator made some
         const uint8_t *blocks = fam == 1 ? e->xbox : e->ps;
-        if (blocks) stamp_blocks(e, blocks, buf, row);
+        if (blocks) stamp_blocks(e, blocks, buf, row, bpb);
         return true;
     }
     // Keyboard: draw the cap of the key bound to this button right now.
@@ -296,6 +333,23 @@ bool texpatch_apply(uint64_t guest_hash, uint32_t w, uint32_t h, uint32_t row, u
     if (!sc) return true;  // unbound: no prompt to draw
     const Glyph *g = glyph_for(bind_key_label(sc));
     if (!g || !g_glyph_cell) return true;
+    if (e->kind == KIND_BC5) {
+        // A BC5 icon is two masks (G the body, R the glyph): the cap becomes a glyph mask - its bright
+        // legend and border over its dark face - written into the R half of each block only.
+        uint8_t *mask = malloc((size_t)e->rw * e->rh);
+        if (!mask) return true;
+        for (uint32_t y = 0; y < e->rh; y++)
+            for (uint32_t x = 0; x < e->rw; x++) {
+                uint32_t sx = x * g_glyph_cell / e->rw, sy = y * g_glyph_cell / e->rh;
+                const uint8_t *px = g->rgba + ((size_t)sy * g_glyph_cell + sx) * 4;
+                int lum = (px[0] * 3 + px[1] * 6 + px[2]) / 10;
+                mask[(size_t)y * e->rw + x] = px[3] && lum >= 96 ? 255 : 0;
+            }
+        stamp_mask_r(e, mask, buf, row, bpb);
+        free(mask);
+        return true;
+    }
+    if (e->kind != KIND_BC3) return true;  // no keyboard composition for the other formats (yet)
     // Scale the square cap art into the region (nearest texel; the caps are flat art, so this stays crisp).
     uint8_t *canvas = malloc((size_t)e->rw * e->rh * 4);
     if (!canvas) return true;
